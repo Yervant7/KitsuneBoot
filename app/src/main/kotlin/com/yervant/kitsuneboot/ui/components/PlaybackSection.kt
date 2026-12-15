@@ -402,7 +402,7 @@ fun PlaybackSection(
                     val sliderMax = maxOf(sliderMin + 1f, uiState.videoEndMs.toFloat())
                     val splitValue = uiState.splitPointMs.toFloat().coerceIn(sliderMin, sliderMax)
 
-                    Slider(
+                    ControlledSlider(
                         value = splitValue,
                         onValueChange = { onSplitPointChanged(it.toLong()) },
                         valueRange = sliderMin..sliderMax,
@@ -513,7 +513,7 @@ fun PlaybackSection(
 
                         Spacer(modifier = Modifier.height(6.dp))
 
-                        Slider(
+                        ControlledSlider(
                             value = uiState.part0PauseSeconds,
                             onValueChange = onPart0PauseSecondsChanged,
                             valueRange = 0f..3f,

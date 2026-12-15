@@ -56,121 +56,6 @@ enum class ImageFormat {
     JPEG
 }
 
-class BitmapPool(
-    val width: Int,
-    val height: Int,
-    val config: Bitmap.Config = Bitmap.Config.ARGB_8888,
-    maxPoolSize: Int = 16
-) {
-    private val pool = ArrayBlockingQueue<Bitmap>(maxPoolSize)
-
-    fun acquire(): Bitmap {
-        return pool.poll() ?: createBitmap(width, height, config)
-    }
-
-    fun release(bitmap: Bitmap) {
-        if (!bitmap.isRecycled && bitmap.width == width && bitmap.height == height && bitmap.config == config) {
-            if (!pool.offer(bitmap)) {
-                bitmap.recycle()
-            }
-        } else if (!bitmap.isRecycled) {
-            bitmap.recycle()
-        }
-    }
-
-    fun clear() {
-        while (true) {
-            val bmp = pool.poll() ?: break
-            if (!bmp.isRecycled) {
-                bmp.recycle()
-            }
-        }
-    }
-}
-
-class ByteArrayPool(
-    val bufferSize: Int,
-    maxPoolSize: Int = 16
-) {
-    private val pool = ArrayBlockingQueue<ByteArray>(maxPoolSize)
-
-    fun acquire(): ByteArray {
-        return pool.poll() ?: ByteArray(bufferSize)
-    }
-
-    fun release(buffer: ByteArray) {
-        if (buffer.size >= bufferSize) {
-            pool.offer(buffer)
-        }
-    }
-}
-
-class PooledByteArrayOutputStream(
-    private val pool: ByteArrayPool
-) : OutputStream() {
-    var buffer: ByteArray = pool.acquire()
-        private set
-    var count: Int = 0
-        private set
-
-    override fun write(b: Int) {
-        ensureCapacity(count + 1)
-        buffer[count++] = b.toByte()
-    }
-
-    override fun write(b: ByteArray, off: Int, len: Int) {
-        if (len <= 0) return
-        ensureCapacity(count + len)
-        System.arraycopy(b, off, buffer, count, len)
-        count += len
-    }
-
-    private fun ensureCapacity(minCapacity: Int) {
-        if (minCapacity > buffer.size) {
-            val newSize = maxOf(buffer.size * 2, minCapacity)
-            val newBuffer = ByteArray(newSize)
-            System.arraycopy(buffer, 0, newBuffer, 0, count)
-            buffer = newBuffer
-        }
-    }
-
-    fun reset() {
-        count = 0
-    }
-
-    fun detachBufferAndReset(): Pair<ByteArray, Int> {
-        val currentBuf = buffer
-        val currentCount = count
-        buffer = pool.acquire()
-        count = 0
-        return Pair(currentBuf, currentCount)
-    }
-
-    fun release() {
-        pool.release(buffer)
-    }
-}
-
-class CountingOutputStream(private val target: OutputStream) : OutputStream() {
-    var bytesWritten: Long = 0L
-        private set
-
-    override fun write(b: Int) {
-        target.write(b)
-        bytesWritten++
-    }
-
-    override fun write(b: ByteArray, off: Int, len: Int) {
-        if (len > 0) {
-            target.write(b, off, len)
-            bytesWritten += len
-        }
-    }
-
-    override fun flush() = target.flush()
-    override fun close() = target.close()
-}
-
 object BootAnimationGenerator {
     const val MAX_DURATION_MS = 60_000L // 60 seconds limit
     const val MAX_FILE_SIZE_BYTES = 100 * 1024 * 1024L // 100 MB limit
@@ -376,22 +261,29 @@ object BootAnimationGenerator {
         val descBytes = descContent.toByteArray(Charsets.UTF_8)
         val descCrc = CRC32().apply { update(descBytes) }.value
 
-        // 3. Concurrent streaming pipeline setup
+        // 3. Concurrent streaming pipeline setup (sized from the memory actually available)
         val availableCores = Runtime.getRuntime().availableProcessors()
-        val workerCount = availableCores.coerceIn(2, 16)
         val decoderCount = if (totalDecodedFrames >= 12) availableCores.coerceIn(2, 4) else 1
 
-        val rawChannel = Channel<RawFrameTask>(capacity = workerCount * 2)
-        val compressedChannel = Channel<CompressedFrame>(capacity = workerCount * 2)
+        val memoryInfo = android.app.ActivityManager.MemoryInfo()
+        (context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager)?.getMemoryInfo(memoryInfo)
+        val budget = GenerationBudget.plan(
+            cores = availableCores,
+            maxHeapBytes = Runtime.getRuntime().maxMemory(),
+            availNativeBytes = if (memoryInfo.availMem > 0L) memoryInfo.availMem else Runtime.getRuntime().maxMemory() * 4,
+            frameWidth = frameWidth,
+            frameHeight = frameHeight,
+            format = imageFormat,
+            decoderCount = decoderCount
+        )
+        val workerCount = budget.workerCount
 
-        val bitmapPool = BitmapPool(frameWidth, frameHeight, maxPoolSize = workerCount * 2)
+        val rawChannel = Channel<RawFrameTask>(capacity = budget.channelCapacity)
+        val compressedChannel = Channel<CompressedFrame>(capacity = budget.channelCapacity)
 
-        val initialBufferSize = if (imageFormat == ImageFormat.JPEG) {
-            (frameWidth * frameHeight / 2).coerceIn(256 * 1024, 4 * 1024 * 1024)
-        } else {
-            (frameWidth * frameHeight * 4).coerceIn(1024 * 1024, 16 * 1024 * 1024)
-        }
-        val byteArrayPool = ByteArrayPool(initialBufferSize, maxPoolSize = workerCount * 2)
+        val bitmapPool = BitmapPool(frameWidth, frameHeight, maxPoolSize = workerCount + 1)
+
+        val byteArrayPool = ByteArrayPool(budget.initialBufferBytes, maxPoolSize = workerCount + 1)
         val countingOut = CountingOutputStream(outputStream)
 
         ZipOutputStream(BufferedOutputStream(countingOut, 512 * 1024)).use { zipOut ->
@@ -400,164 +292,86 @@ object BootAnimationGenerator {
 
             try {
                 coroutineScope {
-                    // Producer: Hardware Video Decoder (GPU/MediaCodec) with automatic fallback to Multi-Retriever
+                    // Producer: Hardware Video Decoder (GPU/MediaCodec). Whatever it cannot produce is completed
+                    // by the Multi-Retriever fallback, continuing right after the last hardware frame (no duplicates).
                     launch(Dispatchers.IO) {
                         if (isDualVideo) {
+                            val loopUri = requireNotNull(loopVideoUri) { "Loop video URI cannot be null in dual video mode." }
                             // Decode Video 1 (Intro -> part0)
                             onProgress("Extracting Intro frames...", 0.05f)
-                            val hwPart0Success = try {
-                                HardwareVideoDecoder.decode(
-                                    context = context,
-                                    videoUri = videoUri,
-                                    frameWidth = frameWidth,
-                                    frameHeight = frameHeight,
-                                    targetFps = targetFps,
-                                    scalingMode = scalingMode,
-                                    backgroundColor = backgroundColor,
-                                    rotationDegrees = rotationDegrees,
-                                    startMs = effectiveStartMs,
-                                    endMs = effectiveEndMs,
-                                    multiPartMode = true,
-                                    splitPointMs = 0L,
-                                    totalTargetFrames = part0TotalFrames,
-                                    part0TotalFrames = part0TotalFrames,
-                                    bitmapPool = bitmapPool,
-                                    rawChannel = rawChannel,
-                                    frameIndexOffset = 0,
-                                    overrideIsPart0 = true,
-                                    isCancelled = isCancelled
-                                )
-                            } catch (e: Exception) {
-                                if (e is kotlinx.coroutines.CancellationException || e is InterruptedException) throw e
-                                false
-                            }
-
-                            if (!hwPart0Success) {
-                                decodeWithMultiRetriever(
-                                    context = context,
-                                    videoUri = videoUri,
-                                    frameWidth = frameWidth,
-                                    frameHeight = frameHeight,
-                                    targetFps = targetFps,
-                                    scalingMode = scalingMode,
-                                    backgroundColor = backgroundColor,
-                                    rotationDegrees = rotationDegrees,
-                                    effectiveStartMs = effectiveStartMs,
-                                    effectiveSplitMs = 0L,
-                                    multiPartMode = true,
-                                    totalTargetFrames = part0TotalFrames,
-                                    part0TotalFrames = part0TotalFrames,
-                                    decoderCount = decoderCount,
-                                    bitmapPool = bitmapPool,
-                                    rawChannel = rawChannel,
-                                    frameIndexOffset = 0,
-                                    overrideIsPart0 = true,
-                                    isCancelled = isCancelled
-                                )
-                            }
+                            decodeSegment(
+                                context = context,
+                                videoUri = videoUri,
+                                frameWidth = frameWidth,
+                                frameHeight = frameHeight,
+                                targetFps = targetFps,
+                                scalingMode = scalingMode,
+                                backgroundColor = backgroundColor,
+                                rotationDegrees = rotationDegrees,
+                                startMs = effectiveStartMs,
+                                endMs = effectiveEndMs,
+                                multiPartMode = true,
+                                splitPointMs = 0L,
+                                effectiveSplitMs = 0L,
+                                totalFrames = part0TotalFrames,
+                                part0TotalFrames = part0TotalFrames,
+                                decoderCount = decoderCount,
+                                bitmapPool = bitmapPool,
+                                rawChannel = rawChannel,
+                                frameIndexOffset = 0,
+                                overrideIsPart0 = true,
+                                isCancelled = isCancelled
+                            )
 
                             // Decode Video 2 (Loop -> part1)
                             onProgress("Extracting Loop frames...", 0.35f)
-                            val hwPart1Success = try {
-                                HardwareVideoDecoder.decode(
-                                    context = context,
-                                    videoUri = loopVideoUri!!,
-                                    frameWidth = frameWidth,
-                                    frameHeight = frameHeight,
-                                    targetFps = targetFps,
-                                    scalingMode = scalingMode,
-                                    backgroundColor = backgroundColor,
-                                    rotationDegrees = loopRotationDegrees,
-                                    startMs = loopEffectiveStartMs,
-                                    endMs = loopEffectiveEndMs,
-                                    multiPartMode = true,
-                                    splitPointMs = 0L,
-                                    totalTargetFrames = basePart1Frames,
-                                    part0TotalFrames = 0,
-                                    bitmapPool = bitmapPool,
-                                    rawChannel = rawChannel,
-                                    frameIndexOffset = part0TotalFrames,
-                                    overrideIsPart0 = false,
-                                    isCancelled = isCancelled
-                                )
-                            } catch (e: Exception) {
-                                if (e is kotlinx.coroutines.CancellationException || e is InterruptedException) throw e
-                                false
-                            }
-
-                            if (!hwPart1Success) {
-                                decodeWithMultiRetriever(
-                                    context = context,
-                                    videoUri = loopVideoUri!!,
-                                    frameWidth = frameWidth,
-                                    frameHeight = frameHeight,
-                                    targetFps = targetFps,
-                                    scalingMode = scalingMode,
-                                    backgroundColor = backgroundColor,
-                                    rotationDegrees = loopRotationDegrees,
-                                    effectiveStartMs = loopEffectiveStartMs,
-                                    effectiveSplitMs = 0L,
-                                    multiPartMode = true,
-                                    totalTargetFrames = basePart1Frames,
-                                    part0TotalFrames = 0,
-                                    decoderCount = decoderCount,
-                                    bitmapPool = bitmapPool,
-                                    rawChannel = rawChannel,
-                                    frameIndexOffset = part0TotalFrames,
-                                    overrideIsPart0 = false,
-                                    isCancelled = isCancelled
-                                )
-                            }
+                            decodeSegment(
+                                context = context,
+                                videoUri = loopUri,
+                                frameWidth = frameWidth,
+                                frameHeight = frameHeight,
+                                targetFps = targetFps,
+                                scalingMode = scalingMode,
+                                backgroundColor = backgroundColor,
+                                rotationDegrees = loopRotationDegrees,
+                                startMs = loopEffectiveStartMs,
+                                endMs = loopEffectiveEndMs,
+                                multiPartMode = true,
+                                splitPointMs = 0L,
+                                effectiveSplitMs = 0L,
+                                totalFrames = basePart1Frames,
+                                part0TotalFrames = 0,
+                                decoderCount = decoderCount,
+                                bitmapPool = bitmapPool,
+                                rawChannel = rawChannel,
+                                frameIndexOffset = part0TotalFrames,
+                                overrideIsPart0 = false,
+                                isCancelled = isCancelled
+                            )
                         } else {
-                            val hardwareSuccess = try {
-                                HardwareVideoDecoder.decode(
-                                    context = context,
-                                    videoUri = videoUri,
-                                    frameWidth = frameWidth,
-                                    frameHeight = frameHeight,
-                                    targetFps = targetFps,
-                                    scalingMode = scalingMode,
-                                    backgroundColor = backgroundColor,
-                                    rotationDegrees = rotationDegrees,
-                                    startMs = effectiveStartMs,
-                                    endMs = effectiveEndMs,
-                                    multiPartMode = multiPartMode,
-                                    splitPointMs = splitPointMs,
-                                    totalTargetFrames = totalDecodedFrames,
-                                    part0TotalFrames = part0TotalFrames,
-                                    bitmapPool = bitmapPool,
-                                    rawChannel = rawChannel,
-                                    isCancelled = isCancelled
-                                )
-                            } catch (e: kotlinx.coroutines.CancellationException) {
-                                throw e
-                            } catch (e: InterruptedException) {
-                                throw e
-                            } catch (e: Exception) {
-                                false
-                            }
-
-                            if (!hardwareSuccess) {
-                                decodeWithMultiRetriever(
-                                    context = context,
-                                    videoUri = videoUri,
-                                    frameWidth = frameWidth,
-                                    frameHeight = frameHeight,
-                                    targetFps = targetFps,
-                                    scalingMode = scalingMode,
-                                    backgroundColor = backgroundColor,
-                                    rotationDegrees = rotationDegrees,
-                                    effectiveStartMs = effectiveStartMs,
-                                    effectiveSplitMs = effectiveSplitMs,
-                                    multiPartMode = multiPartMode,
-                                    totalTargetFrames = totalDecodedFrames,
-                                    part0TotalFrames = part0TotalFrames,
-                                    decoderCount = decoderCount,
-                                    bitmapPool = bitmapPool,
-                                    rawChannel = rawChannel,
-                                    isCancelled = isCancelled
-                                )
-                            }
+                            decodeSegment(
+                                context = context,
+                                videoUri = videoUri,
+                                frameWidth = frameWidth,
+                                frameHeight = frameHeight,
+                                targetFps = targetFps,
+                                scalingMode = scalingMode,
+                                backgroundColor = backgroundColor,
+                                rotationDegrees = rotationDegrees,
+                                startMs = effectiveStartMs,
+                                endMs = effectiveEndMs,
+                                multiPartMode = multiPartMode,
+                                splitPointMs = splitPointMs,
+                                effectiveSplitMs = effectiveSplitMs,
+                                totalFrames = totalDecodedFrames,
+                                part0TotalFrames = part0TotalFrames,
+                                decoderCount = decoderCount,
+                                bitmapPool = bitmapPool,
+                                rawChannel = rawChannel,
+                                frameIndexOffset = 0,
+                                overrideIsPart0 = null,
+                                isCancelled = isCancelled
+                            )
                         }
                         rawChannel.close()
                     }
@@ -614,7 +428,9 @@ object BootAnimationGenerator {
                     }
 
                     // Sequencer / Consumer: writes compressed frames strictly in ascending index order and returns buffers to pool
-                    val pendingFrames = mutableMapOf<Int, CompressedFrame>()
+                    val sequencer = FrameSequencer<CompressedFrame> { duplicate ->
+                        byteArrayPool.release(duplicate.bytes)
+                    }
                     val bounceDir = java.io.File(context.cacheDir, "bounce_${System.currentTimeMillis()}").apply { mkdirs() }
                     val fileExtension = if (imageFormat == ImageFormat.PNG) "png" else "jpg"
                     var maxPart1FrameIndex = -1
@@ -634,36 +450,20 @@ object BootAnimationGenerator {
                     }
 
                     try {
-                        var nextExpectedIndex = 0
                         var writtenCount = 0
 
                         for (frame in compressedChannel) {
                             ensureActive()
                             if (isCancelled()) throw InterruptedException("Operation cancelled by user.")
 
-                            if (frame.frameIndex == nextExpectedIndex) {
-                                savePingPongFrameIfNeeded(frame)
-                                addStoredEntryToZip(zipOut, frame.relativePath, frame.bytes, frame.length, frame.crc32)
-                                byteArrayPool.release(frame.bytes)
+                            for (ready in sequencer.offer(frame.frameIndex, frame)) {
+                                savePingPongFrameIfNeeded(ready)
+                                addStoredEntryToZip(zipOut, ready.relativePath, ready.bytes, ready.length, ready.crc32)
+                                byteArrayPool.release(ready.bytes)
                                 writtenCount++
-                                nextExpectedIndex++
 
                                 val progress = 0.05f + (writtenCount.toFloat() / totalTargetFrames) * 0.90f
                                 onProgress("Processing & packaging frame $writtenCount of $totalTargetFrames...", progress)
-
-                                while (pendingFrames.containsKey(nextExpectedIndex)) {
-                                    val nextFrame = pendingFrames.remove(nextExpectedIndex)!!
-                                    savePingPongFrameIfNeeded(nextFrame)
-                                    addStoredEntryToZip(zipOut, nextFrame.relativePath, nextFrame.bytes, nextFrame.length, nextFrame.crc32)
-                                    byteArrayPool.release(nextFrame.bytes)
-                                    writtenCount++
-                                    nextExpectedIndex++
-
-                                    val p = 0.05f + (writtenCount.toFloat() / totalTargetFrames) * 0.90f
-                                    onProgress("Processing & packaging frame $writtenCount of $totalTargetFrames...", p)
-                                }
-                            } else {
-                                pendingFrames[frame.frameIndex] = frame
                             }
                         }
 
@@ -692,11 +492,10 @@ object BootAnimationGenerator {
                         }
                     } finally {
                         bounceDir.deleteRecursively()
-                        // Release any frames remaining in pendingFrames
-                        for (frame in pendingFrames.values) {
+                        // Release any frames still waiting for a missing predecessor
+                        for (frame in sequencer.drain()) {
                             byteArrayPool.release(frame.bytes)
                         }
-                        pendingFrames.clear()
 
                         // Drain remaining tasks in case of cancellation/error to prevent bitmap/buffer leaks
                         while (true) {
@@ -711,6 +510,11 @@ object BootAnimationGenerator {
 
                     coordinatorJob.join()
                 }
+            } catch (e: OutOfMemoryError) {
+                throw IllegalStateException(
+                    "Out of memory while generating frames. Reduce the frame resolution scale or FPS and try again.",
+                    e
+                )
             } finally {
                 bitmapPool.clear()
             }
@@ -952,6 +756,90 @@ object BootAnimationGenerator {
         return raw
     }
 
+    /**
+     * Produces [totalFrames] frames of one video segment: hardware decoder first, then the
+     * multi-retriever fallback for whatever the hardware pass did not deliver (starting right after
+     * the last hardware frame, so no index is produced twice).
+     */
+    private suspend fun decodeSegment(
+        context: Context,
+        videoUri: Uri,
+        frameWidth: Int,
+        frameHeight: Int,
+        targetFps: Int,
+        scalingMode: ScalingMode,
+        backgroundColor: Int,
+        rotationDegrees: Int,
+        startMs: Long,
+        endMs: Long,
+        multiPartMode: Boolean,
+        splitPointMs: Long,
+        effectiveSplitMs: Long,
+        totalFrames: Int,
+        part0TotalFrames: Int,
+        decoderCount: Int,
+        bitmapPool: BitmapPool,
+        rawChannel: Channel<RawFrameTask>,
+        frameIndexOffset: Int,
+        overrideIsPart0: Boolean?,
+        isCancelled: () -> Boolean
+    ) {
+        val hardwareResult = try {
+            HardwareVideoDecoder.decode(
+                context = context,
+                videoUri = videoUri,
+                frameWidth = frameWidth,
+                frameHeight = frameHeight,
+                targetFps = targetFps,
+                scalingMode = scalingMode,
+                backgroundColor = backgroundColor,
+                rotationDegrees = rotationDegrees,
+                startMs = startMs,
+                endMs = endMs,
+                multiPartMode = multiPartMode,
+                splitPointMs = splitPointMs,
+                totalTargetFrames = totalFrames,
+                part0TotalFrames = part0TotalFrames,
+                bitmapPool = bitmapPool,
+                rawChannel = rawChannel,
+                frameIndexOffset = frameIndexOffset,
+                overrideIsPart0 = overrideIsPart0,
+                isCancelled = isCancelled
+            )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: InterruptedException) {
+            throw e
+        } catch (e: Exception) {
+            DecodeResult(0, false)
+        }
+
+        if (hardwareResult.capturedFrames < totalFrames) {
+            decodeWithMultiRetriever(
+                context = context,
+                videoUri = videoUri,
+                frameWidth = frameWidth,
+                frameHeight = frameHeight,
+                targetFps = targetFps,
+                scalingMode = scalingMode,
+                backgroundColor = backgroundColor,
+                rotationDegrees = rotationDegrees,
+                effectiveStartMs = startMs,
+                effectiveSplitMs = effectiveSplitMs,
+                multiPartMode = multiPartMode,
+                totalTargetFrames = totalFrames,
+                part0TotalFrames = part0TotalFrames,
+                decoderCount = decoderCount,
+                bitmapPool = bitmapPool,
+                rawChannel = rawChannel,
+                frameIndexOffset = frameIndexOffset,
+                overrideIsPart0 = overrideIsPart0,
+                firstFrame = hardwareResult.capturedFrames,
+                isCancelled = isCancelled
+            )
+        }
+    }
+
     private suspend fun decodeWithMultiRetriever(
         context: Context,
         videoUri: Uri,
@@ -971,12 +859,15 @@ object BootAnimationGenerator {
         rawChannel: Channel<RawFrameTask>,
         frameIndexOffset: Int = 0,
         overrideIsPart0: Boolean? = null,
+        firstFrame: Int = 0,
         isCancelled: () -> Boolean
     ) = coroutineScope {
-        val sliceSize = (totalTargetFrames + decoderCount - 1) / decoderCount
+        // Frames are interleaved between the retrievers (d, d + n, d + 2n, ...) instead of split into
+        // contiguous slices: the sequencer then never has to hold back more than a few frames while
+        // waiting for the slowest retriever, keeping memory bounded.
         val producerJobs = (0 until decoderCount).mapNotNull { d ->
-            val sliceStart = d * sliceSize
-            val sliceEnd = minOf(sliceStart + sliceSize, totalTargetFrames)
+            val sliceStart = firstFrame + d
+            val sliceEnd = totalTargetFrames
             if (sliceStart >= sliceEnd) return@mapNotNull null
 
             launch(Dispatchers.IO) {
@@ -995,7 +886,7 @@ object BootAnimationGenerator {
 
                 try {
                     if (initialized) {
-                        for (i in sliceStart until sliceEnd) {
+                        for (i in sliceStart until sliceEnd step decoderCount) {
                             ensureActive()
                             if (isCancelled()) throw InterruptedException("Operation cancelled by user.")
 
@@ -1028,7 +919,7 @@ object BootAnimationGenerator {
                             rawChannel.send(RawFrameTask(globalFrameIndex, isPart0, partFrameIndex, outputBitmap))
                         }
                     } else {
-                        for (i in sliceStart until sliceEnd) {
+                        for (i in sliceStart until sliceEnd step decoderCount) {
                             ensureActive()
                             val isPart0 = overrideIsPart0 ?: (!multiPartMode || i < part0TotalFrames)
                             val partFrameIndex = if (overrideIsPart0 != null) i else (if (isPart0) i else i - part0TotalFrames)

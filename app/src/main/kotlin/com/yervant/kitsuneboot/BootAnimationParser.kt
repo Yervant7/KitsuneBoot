@@ -89,36 +89,82 @@ object BootAnimationParser {
      * Parses a bootanimation.zip or a Magisk/KernelSU root module ZIP input stream.
      */
     fun parse(inputStream: InputStream, fileSizeBytes: Long = 0L): BootAnimationInfo {
+        return ZipInputStream(inputStream).use { zipIn -> parseZip(zipIn, fileSizeBytes, depth = 0) }
+    }
+
+    /** Maximum accepted size for text entries (desc.txt, module.prop). */
+    internal const val MAX_TEXT_ENTRY_BYTES = 64 * 1024
+
+    /** Maximum size of the image kept as preview; larger images are skipped. */
+    internal const val MAX_PREVIEW_IMAGE_BYTES = 4 * 1024 * 1024
+
+    /**
+     * Reads up to [maxBytes] from this stream. Returns null if the stream holds more than
+     * [maxBytes]; the remainder is left unread (the caller closes the entry afterwards).
+     */
+    internal fun InputStream.readLimited(maxBytes: Int): ByteArray? {
+        val out = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8 * 1024)
+        var total = 0
+        while (true) {
+            val read = read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > maxBytes) return null
+            out.write(buffer, 0, read)
+        }
+        return out.toByteArray()
+    }
+
+    /**
+     * Parses a zip stream. A nested bootanimation.zip (Magisk module layout) is parsed in
+     * streaming mode straight from the entry, so it is never materialized in memory.
+     * Nesting is limited to a single level.
+     */
+    private fun parseZip(zipIn: ZipInputStream, fileSizeBytes: Long, depth: Int): BootAnimationInfo {
         var descContent: String? = null
         val frameCounts = mutableMapOf<String, Int>()
-        var nestedBootAnimBytes: ByteArray? = null
+        var nestedInfo: BootAnimationInfo? = null
         var modulePropContent: String? = null
         var firstImageBytes: ByteArray? = null
+        var previewSkipped = false
 
-        ZipInputStream(inputStream).use { zipIn ->
-            var entry = zipIn.nextEntry
-            while (entry != null) {
-                val name = entry.name
-                val nameLower = name.lowercase()
-                if (name.equals("desc.txt", ignoreCase = true)) {
-                    descContent = zipIn.readBytes().toString(Charsets.UTF_8)
-                } else if (name.equals("module.prop", ignoreCase = true)) {
-                    modulePropContent = zipIn.readBytes().toString(Charsets.UTF_8)
-                } else if (nameLower.endsWith("bootanimation.zip")) {
-                    nestedBootAnimBytes = zipIn.readBytes()
-                } else if (!entry.isDirectory) {
-                    val slashIndex = name.indexOf('/')
-                    if (slashIndex != -1) {
-                        val partName = name.substring(0, slashIndex)
-                        frameCounts[partName] = (frameCounts[partName] ?: 0) + 1
+        var entry = zipIn.nextEntry
+        while (entry != null) {
+            val name = entry.name
+            val nameLower = name.lowercase()
+            if (name.equals("desc.txt", ignoreCase = true)) {
+                val bytes = zipIn.readLimited(MAX_TEXT_ENTRY_BYTES)
+                    ?: throw IllegalArgumentException("Invalid archive: desc.txt is too large.")
+                descContent = bytes.toString(Charsets.UTF_8)
+            } else if (name.equals("module.prop", ignoreCase = true)) {
+                val bytes = zipIn.readLimited(MAX_TEXT_ENTRY_BYTES)
+                    ?: throw IllegalArgumentException("Invalid archive: module.prop is too large.")
+                modulePropContent = bytes.toString(Charsets.UTF_8)
+            } else if (nameLower.endsWith("bootanimation.zip")) {
+                if (depth == 0) {
+                    val nonClosing = object : java.io.FilterInputStream(zipIn) {
+                        override fun close() {}
                     }
-                    if (firstImageBytes == null && (nameLower.endsWith(".png") || nameLower.endsWith(".jpg") || nameLower.endsWith(".jpeg"))) {
-                        firstImageBytes = zipIn.readBytes()
+                    nestedInfo = ZipInputStream(nonClosing).use { inner ->
+                        parseZip(inner, fileSizeBytes, depth = 1)
                     }
                 }
-                zipIn.closeEntry()
-                entry = zipIn.nextEntry
+            } else if (!entry.isDirectory) {
+                val slashIndex = name.indexOf('/')
+                if (slashIndex != -1) {
+                    val partName = name.substring(0, slashIndex)
+                    frameCounts[partName] = (frameCounts[partName] ?: 0) + 1
+                }
+                if (firstImageBytes == null && !previewSkipped &&
+                    (nameLower.endsWith(".png") || nameLower.endsWith(".jpg") || nameLower.endsWith(".jpeg"))
+                ) {
+                    val bytes = zipIn.readLimited(MAX_PREVIEW_IMAGE_BYTES)
+                    if (bytes != null) firstImageBytes = bytes else previewSkipped = true
+                }
             }
+            zipIn.closeEntry()
+            entry = zipIn.nextEntry
         }
 
         var modName: String? = null
@@ -135,16 +181,16 @@ object BootAnimationParser {
             }
         }
 
-        if (nestedBootAnimBytes != null) {
+        val nested = nestedInfo
+        if (nested != null) {
             // Nested bootanimation.zip found in Magisk module
-            val innerInfo = parse(java.io.ByteArrayInputStream(nestedBootAnimBytes), fileSizeBytes)
-            return innerInfo.copy(
+            return nested.copy(
                 isModule = true,
                 moduleName = modName,
                 moduleAuthor = modAuthor,
                 moduleVersion = modVersion,
                 fileSizeBytes = fileSizeBytes,
-                previewImageBytes = innerInfo.previewImageBytes
+                previewImageBytes = nested.previewImageBytes
             )
         }
 

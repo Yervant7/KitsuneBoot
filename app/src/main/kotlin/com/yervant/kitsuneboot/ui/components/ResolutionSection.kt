@@ -287,7 +287,7 @@ fun ResolutionSection(
                 Spacer(modifier = Modifier.height(6.dp))
 
                 // Percentage Slider
-                Slider(
+                ControlledSlider(
                     value = uiState.frameScalePercent.toFloat(),
                     onValueChange = {
                         onCustomFrameResolutionChanged(false)

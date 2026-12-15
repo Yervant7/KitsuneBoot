@@ -43,7 +43,11 @@ apksign {
 
 android {
     namespace = "com.yervant.kitsuneboot"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
 
     defaultConfig {
         applicationId = "com.yervant.kitsuneboot"
@@ -53,7 +57,6 @@ android {
         versionName = "v1.1.0"
 
         signingConfig = signingConfigs.getByName("debug")
-        multiDexEnabled = false
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -81,7 +84,6 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            multiDexEnabled = true
         }
     }
     compileOptions {
@@ -109,5 +111,5 @@ dependencies {
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.compose.material.icons.core)
     debugImplementation(libs.androidx.compose.ui.tooling)
-    testImplementation("junit:junit:4.13.2")
+    testImplementation(libs.junit)
 }

@@ -21,34 +21,45 @@
 package com.yervant.kitsuneboot
 
 import android.content.Context
+import android.content.Intent
 import android.media.MediaMetadataRetriever
 import android.net.Uri
-import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import java.io.File
-import java.io.FileOutputStream
 
 class BootAnimationViewModel : ViewModel() {
 
     private val _uiState = MutableStateFlow(BootAnimationUiState())
     val uiState: StateFlow<BootAnimationUiState> = _uiState.asStateFlow()
 
-    private var generationJob: Job? = null
     private var previewJob: Job? = null
+    private var videoMetadataJob: Job? = null
+    private var loopMetadataJob: Job? = null
+
+    init {
+        // Generation runs in GenerationManager (application scope); mirror its state into the UI.
+        viewModelScope.launch {
+            GenerationManager.instance.state.collect { applyGenerationState(it) }
+        }
+    }
+
+    /** Removes cache leftovers of generations killed together with the process. */
+    fun cleanStaleCache(context: Context) {
+        val cacheDir = context.applicationContext.cacheDir
+        viewModelScope.launch(Dispatchers.IO) { GenerationManager.cleanStaleCacheFiles(cacheDir) }
+    }
 
     fun onVideoSelected(context: Context, uri: Uri) {
         val appContext = context.applicationContext
@@ -62,7 +73,8 @@ class BootAnimationViewModel : ViewModel() {
             )
         }
 
-        viewModelScope.launch(Dispatchers.IO) {
+        videoMetadataJob?.cancel()
+        videoMetadataJob = viewModelScope.launch(Dispatchers.IO) {
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(appContext, uri)
@@ -236,7 +248,8 @@ class BootAnimationViewModel : ViewModel() {
             )
         }
 
-        viewModelScope.launch(Dispatchers.IO) {
+        loopMetadataJob?.cancel()
+        loopMetadataJob = viewModelScope.launch(Dispatchers.IO) {
             val retriever = MediaMetadataRetriever()
             try {
                 retriever.setDataSource(appContext, uri)
@@ -447,139 +460,51 @@ class BootAnimationViewModel : ViewModel() {
     }
 
     fun startGeneration(context: Context, outputUri: Uri) {
-        if (_uiState.value.isGenerating || generationJob?.isActive == true) return
-
         val appContext = context.applicationContext
-        val currentState = _uiState.value
-        val videoUri = currentState.videoUri ?: return
+        val request = _uiState.value.toGenerationRequest(outputUri) ?: return
 
-        _uiState.update {
-            it.copy(
-                isGenerating = true,
-                progressStep = "Starting...",
-                progressValue = 0f,
-                errorMessage = null,
-                successMessage = null
-            )
-        }
+        // The work is owned by GenerationManager (application scope) so it survives this ViewModel.
+        if (!GenerationManager.instance.start(appContext, request)) return
+        _uiState.update { it.copy(errorMessage = null, successMessage = null) }
 
-        generationJob = viewModelScope.launch(Dispatchers.IO) {
-            var isSuccess = false
-            var generatedBootAnimBytes = 0L
-            try {
-                if (currentState.exportAsMagiskModule) {
-                    // Generate temp bootanimation.zip then package as Magisk module
-                    val tempBootAnim = File(appContext.cacheDir, "temp_bootanimation_${System.currentTimeMillis()}.zip")
-                    try {
-                        FileOutputStream(tempBootAnim).use { tempOut ->
-                            generatedBootAnimBytes = generateAnimationToStream(appContext, currentState, videoUri, tempOut)
-                        }
-
-                        _uiState.update { it.copy(progressStep = "Packaging Magisk Module...", progressValue = 0.95f) }
-                        appContext.contentResolver.openOutputStream(outputUri)?.use { magiskOut ->
-                            MagiskModuleGenerator.createModule(
-                                bootAnimFile = tempBootAnim,
-                                moduleName = currentState.magiskModuleName,
-                                moduleAuthor = currentState.magiskModuleAuthor,
-                                outputStream = magiskOut
-                            )
-                        }
-                        isSuccess = true
-                    } finally {
-                        tempBootAnim.delete()
-                    }
-                } else {
-                    appContext.contentResolver.openOutputStream(outputUri)?.use { out ->
-                        generatedBootAnimBytes = generateAnimationToStream(appContext, currentState, videoUri, out)
-                    }
-                    isSuccess = true
-                }
-
-                if (isSuccess) {
-                    val sizeMb = generatedBootAnimBytes / (1024f * 1024f)
-                    val isOom = generatedBootAnimBytes > BootAnimationUiState.OOM_THRESHOLD_BYTES
-                    _uiState.update {
-                        it.copy(
-                            isGenerating = false,
-                            successMessage = if (currentState.exportAsMagiskModule) "Magisk Module created successfully!" else "bootanimation.zip created successfully!",
-                            showOomWarningDialog = isOom,
-                            generatedFileSizeMb = sizeMb
-                        )
-                    }
-                }
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-
-                if (e !is InterruptedException) {
-                    _uiState.update {
-                        it.copy(
-                            isGenerating = false,
-                            errorMessage = e.message ?: "An unexpected error occurred."
-                        )
-                    }
-                } else {
-                    _uiState.update { it.copy(isGenerating = false) }
-                }
-            } finally {
-                if (!isSuccess) {
-                    withContext(NonCancellable) {
-                        try {
-                            DocumentsContract.deleteDocument(appContext.contentResolver, outputUri)
-                        } catch (ignored: Exception) {
-                            // Ignore cleanup errors
-                        }
-                    }
-                }
-            }
+        try {
+            ContextCompat.startForegroundService(appContext, Intent(appContext, GenerationService::class.java))
+        } catch (e: Exception) {
+            // Could not promote to foreground (e.g. background-start restrictions). The generation
+            // still runs while the process is alive, so just carry on.
         }
     }
 
-    private suspend fun generateAnimationToStream(
-        appContext: Context,
-        currentState: BootAnimationUiState,
-        videoUri: Uri,
-        out: java.io.OutputStream
-    ): Long {
-        return BootAnimationGenerator.generate(
-            context = appContext,
-            videoUri = videoUri,
-            canvasWidth = currentState.canvasWidth.toIntOrNull() ?: 1080,
-            canvasHeight = currentState.canvasHeight.toIntOrNull() ?: 2400,
-            frameWidth = currentState.frameWidth.toIntOrNull() ?: 1080,
-            frameHeight = currentState.frameHeight.toIntOrNull() ?: 2400,
-            targetFps = currentState.fps.toIntOrNull() ?: 30,
-            scalingMode = currentState.scalingMode,
-            backgroundColor = currentState.effectiveColor.toArgb(),
-            loopCount = currentState.loopCount.toIntOrNull() ?: 0,
-            pauseCount = currentState.pauseCount.toIntOrNull() ?: 0,
-            partType = currentState.partType,
-            imageFormat = currentState.imageFormat,
-            jpegQuality = currentState.jpegQuality.toIntOrNull() ?: 90,
-            startMs = currentState.videoStartMs,
-            endMs = currentState.videoEndMs,
-            rotationDegrees = currentState.rotationDegrees,
-            multiPartMode = currentState.multiPartMode,
-            multiPartSourceMode = currentState.multiPartSourceMode,
-            loopVideoUri = currentState.loopVideoUri,
-            loopStartMs = currentState.loopVideoStartMs,
-            loopEndMs = currentState.loopVideoEndMs,
-            loopRotationDegrees = currentState.loopRotationDegrees,
-            isPingPongEnabled = currentState.isPingPongEnabled,
-            isCrossfadeEnabled = currentState.isCrossfadeEnabled,
-            crossfadeFrames = currentState.crossfadeFrames,
-            splitPointMs = currentState.splitPointMs,
-            part0LoopCount = currentState.part0LoopCount.toIntOrNull() ?: 1,
-            part0PauseCount = currentState.part0PauseCount.toIntOrNull() ?: 0,
-            part1LoopCount = currentState.part1LoopCount.toIntOrNull() ?: 0,
-            part1PauseCount = currentState.part1PauseCount.toIntOrNull() ?: 0,
-            outputStream = out,
-            onProgress = { step, progress ->
+    /** Mirrors the manager's state into the UI state fields the screens already observe. */
+    private fun applyGenerationState(state: GenerationState) {
+        when (state) {
+            GenerationState.Idle -> _uiState.update {
+                if (it.isGenerating) it.copy(isGenerating = false) else it
+            }
+            is GenerationState.Running -> _uiState.update {
+                it.copy(
+                    isGenerating = true,
+                    progressStep = state.step,
+                    progressValue = state.progress
+                )
+            }
+            is GenerationState.Finished -> {
+                val sizeMb = state.sizeBytes / (1024f * 1024f)
                 _uiState.update {
-                    it.copy(progressStep = step, progressValue = progress)
+                    it.copy(
+                        isGenerating = false,
+                        successMessage = if (state.isMagisk) "Magisk Module created successfully!" else "bootanimation.zip created successfully!",
+                        showOomWarningDialog = state.sizeBytes > BootAnimationUiState.OOM_THRESHOLD_BYTES,
+                        generatedFileSizeMb = sizeMb
+                    )
                 }
-            },
-            isCancelled = { !_uiState.value.isGenerating }
-        )
+                GenerationManager.instance.consumeResult()
+            }
+            is GenerationState.Failed -> {
+                _uiState.update { it.copy(isGenerating = false, errorMessage = state.message) }
+                GenerationManager.instance.consumeResult()
+            }
+        }
     }
 
     fun dismissOomWarningDialog() {
@@ -587,9 +512,7 @@ class BootAnimationViewModel : ViewModel() {
     }
 
     fun cancelGeneration() {
-        _uiState.update { it.copy(isGenerating = false) }
-        generationJob?.cancel()
-        generationJob = null
+        GenerationManager.instance.cancel()
     }
 
     fun clearErrorMessage() {

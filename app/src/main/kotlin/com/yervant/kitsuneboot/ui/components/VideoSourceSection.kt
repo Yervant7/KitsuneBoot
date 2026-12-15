@@ -378,7 +378,7 @@ private fun VideoCardSlot(
                     val rangeStart = videoStartMs.toFloat().coerceIn(0f, maxDuration)
                     val rangeEnd = videoEndMs.toFloat().coerceIn(rangeStart, maxDuration)
 
-                    RangeSlider(
+                    ControlledRangeSlider(
                         value = rangeStart..rangeEnd,
                         onValueChange = { range ->
                             onTrimRangeChanged(range.start.toLong(), range.endInclusive.toLong())

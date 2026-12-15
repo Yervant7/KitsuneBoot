@@ -127,6 +127,10 @@
     <string name="preview_button">Pré-visualizar</string>
     <string name="error_check_form">Corrija os erros no formulário antes de continuar</string>
     <string name="generation_starting">Inicializando geração&#8230;</string>
+    <string name="notif_channel_name">Geração da animação de boot</string>
+    <string name="notif_generation_title">Gerando animação de boot</string>
+    <string name="notif_generation_done">Animação de boot pronta</string>
+    <string name="notif_generation_failed">Falha na geração</string>
     <string name="share_chooser_title">Compartilhar Boot Animation</string>
     <string name="error_could_not_share">Não foi possível compartilhar o arquivo</string>
 
@@ -174,4 +178,9 @@
     <string name="about_copyright">Copyright &#169; 2026 Yervant</string>
     <string name="about_license_title">Licença Pública Geral GNU v3.0 (GPLv3)</string>
     <string name="about_license_body">Este programa é um software livre: você pode redistribuí-lo e/ou modificá-lo sob os termos da Licença Pública Geral GNU conforme publicada pela Free Software Foundation, versão 3 da Licença, ou (a seu critério) qualquer versão posterior.\n\nEste programa é distribuído na expectativa de ser útil, mas SEM QUALQUER GARANTIA; sem mesmo a garantia implícita de COMERCIALIZAÇÃO ou ADEQUAÇÃO A UM DETERMINADO PROPÓSITO. Consulte a Licença Pública Geral GNU para mais detalhes.</string>
+
+    <!-- Acessibilidade -->
+    <string name="preview_frame_description">Quadro da prévia</string>
+    <string name="previous_frame_description">Quadro anterior</string>
+    <string name="next_frame_description">Próximo quadro</string>
 </resources>

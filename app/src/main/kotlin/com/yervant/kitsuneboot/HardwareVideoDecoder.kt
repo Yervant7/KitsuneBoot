@@ -49,12 +49,29 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.coroutineContext
 
+/**
+ * Outcome of a hardware decode pass.
+ *
+ * [capturedFrames] is always contiguous (frames `0 until capturedFrames` were sent to the channel),
+ * so a fallback decoder can safely produce only `capturedFrames until total` without duplicates.
+ * [completed] is false when hardware decoding was aborted (unsupported, stalled or failed).
+ */
+internal data class DecodeResult(val capturedFrames: Int, val completed: Boolean)
+
 internal object HardwareVideoDecoder {
+
+    private const val IDLE_TIMEOUT_MS = 15_000L
+    private const val POST_EOS_IDLE_TIMEOUT_MS = 3_000L
+    private const val FRAME_AVAILABLE_TIMEOUT_MS = 1_000L
+
+    /** Minimum share of frames that must exist before missing ones are padded with the last frame. */
+    private const val PAD_MIN_CAPTURED_RATIO = 0.9
 
     /**
      * Decodes video frames using hardware MediaCodec + SurfaceTexture with OpenGL ES offscreen rendering.
      * Renders frames transformed directly on the GPU and writes them into pooled Bitmaps in [rawChannel].
-     * Returns true if decoding completed successfully, or false if hardware decoding is unsupported.
+     * Returns how many contiguous frames were produced and whether the pass completed; when it did not,
+     * the caller is expected to produce the remaining frames with another decoder.
      */
     internal suspend fun decode(
         context: Context,
@@ -76,7 +93,7 @@ internal object HardwareVideoDecoder {
         frameIndexOffset: Int = 0,
         overrideIsPart0: Boolean? = null,
         isCancelled: () -> Boolean
-    ): Boolean {
+    ): DecodeResult {
         val singleThreadExecutor = Executors.newSingleThreadExecutor()
         val singleThreadDispatcher = singleThreadExecutor.asCoroutineDispatcher()
         return try {
@@ -129,7 +146,8 @@ internal object HardwareVideoDecoder {
         frameIndexOffset: Int = 0,
         overrideIsPart0: Boolean? = null,
         isCancelled: () -> Boolean
-    ): Boolean {
+    ): DecodeResult {
+        var captured = 0
         var extractor: MediaExtractor? = null
         var decoder: MediaCodec? = null
         var eglHelper: EglHelper? = null
@@ -155,31 +173,32 @@ internal object HardwareVideoDecoder {
             }
 
             if (videoTrackIndex == -1 || videoFormat == null) {
-                return false
+                return DecodeResult(0, false)
             }
 
             extractor.selectTrack(videoTrackIndex)
-            val mimeType = videoFormat.getString(MediaFormat.KEY_MIME) ?: return false
+            val mimeType = videoFormat.getString(MediaFormat.KEY_MIME) ?: return DecodeResult(0, false)
 
             val videoWidth = if (videoFormat.containsKey(MediaFormat.KEY_WIDTH)) videoFormat.getInteger(MediaFormat.KEY_WIDTH) else frameWidth
             val videoHeight = if (videoFormat.containsKey(MediaFormat.KEY_HEIGHT)) videoFormat.getInteger(MediaFormat.KEY_HEIGHT) else frameHeight
 
             eglHelper = EglHelper()
             if (!eglHelper.init()) {
-                return false
+                return DecodeResult(0, false)
             }
 
             val textureId = eglHelper.createOESTexture()
-            surfaceTexture = SurfaceTexture(textureId).apply {
+            val activeTexture = SurfaceTexture(textureId).apply {
                 setDefaultBufferSize(frameWidth, frameHeight)
             }
-            surface = Surface(surfaceTexture)
+            surfaceTexture = activeTexture
+            surface = Surface(activeTexture)
 
             handlerThread = HandlerThread("HardwareDecoderSurfaceCallback").apply { start() }
             val callbackHandler = Handler(handlerThread.looper)
 
             val frameAvailableSemaphore = Semaphore(0)
-            surfaceTexture.setOnFrameAvailableListener({
+            activeTexture.setOnFrameAvailableListener({
                 frameAvailableSemaphore.release()
             }, callbackHandler)
 
@@ -187,7 +206,7 @@ internal object HardwareVideoDecoder {
             decoder.configure(videoFormat, surface, null, 0)
             decoder.start()
 
-            renderer = GlRenderer(
+            val activeRenderer = GlRenderer(
                 textureId = textureId,
                 videoWidth = videoWidth,
                 videoHeight = videoHeight,
@@ -196,7 +215,9 @@ internal object HardwareVideoDecoder {
                 scalingMode = scalingMode,
                 backgroundColor = backgroundColor,
                 rotationDegrees = rotationDegrees
-            ).apply { init() }
+            )
+            renderer = activeRenderer
+            activeRenderer.init()
 
             val frameIntervalUs = 1_000_000L / targetFps
             var currentTargetPtsUs = startMs * 1000L
@@ -207,14 +228,46 @@ internal object HardwareVideoDecoder {
             val bufferInfo = MediaCodec.BufferInfo()
             var isExtractorEOS = false
             var isDecoderEOS = false
-            var capturedFrames = 0
+            var hasRenderedFrame = false // the OES texture holds a decoded frame we can re-draw
+            var lastActivityNs = System.nanoTime()
             val timeoutUs = 10_000L
 
             val pixelBuffer = ByteBuffer.allocateDirect(frameWidth * frameHeight * 4).order(ByteOrder.nativeOrder())
 
-            while (capturedFrames < totalTargetFrames && !isDecoderEOS) {
+            /** Draws the current texture content and sends it as the next frame. */
+            suspend fun emitCurrentFrame() {
+                val pooledBitmap = bitmapPool.acquire()
+                try {
+                    activeRenderer.drawAndRead(activeTexture, pixelBuffer, pooledBitmap)
+
+                    val isPart0 = overrideIsPart0 ?: (!multiPartMode || captured < part0TotalFrames)
+                    val partFrameIndex = if (overrideIsPart0 != null) {
+                        captured
+                    } else {
+                        if (isPart0) captured else captured - part0TotalFrames
+                    }
+                    rawChannel.send(
+                        BootAnimationGenerator.RawFrameTask(frameIndexOffset + captured, isPart0, partFrameIndex, pooledBitmap)
+                    )
+                } catch (e: Throwable) {
+                    bitmapPool.release(pooledBitmap)
+                    throw e
+                }
+                captured++
+                currentTargetPtsUs += frameIntervalUs
+                lastActivityNs = System.nanoTime()
+            }
+
+            var reachedEnd = false
+            while (captured < totalTargetFrames && !isDecoderEOS && !reachedEnd) {
                 coroutineContext.ensureActive()
                 if (isCancelled()) throw InterruptedException("Cancelled by user.")
+
+                // Watchdog: a decoder that stops producing output must not hang the whole export.
+                val idleLimitMs = if (isExtractorEOS) POST_EOS_IDLE_TIMEOUT_MS else IDLE_TIMEOUT_MS
+                if ((System.nanoTime() - lastActivityNs) / 1_000_000L > idleLimitMs) {
+                    return DecodeResult(captured, false)
+                }
 
                 // Feed input buffers
                 if (!isExtractorEOS) {
@@ -237,53 +290,69 @@ internal object HardwareVideoDecoder {
 
                 // Dequeue output buffers
                 val outputBufferIndex = decoder.dequeueOutputBuffer(bufferInfo, timeoutUs)
-                if (outputBufferIndex >= 0) {
-                    if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
-                        isDecoderEOS = true
+                if (outputBufferIndex < 0) continue
+                lastActivityNs = System.nanoTime()
+
+                val isEosFlag = (bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
+                if (isEosFlag) isDecoderEOS = true
+                if (isEosFlag && bufferInfo.size == 0) {
+                    // Pure end-of-stream marker, carries no picture.
+                    decoder.releaseOutputBuffer(outputBufferIndex, false)
+                    continue
+                }
+
+                val presentationTimeUs = bufferInfo.presentationTimeUs
+                if (presentationTimeUs > endPtsUs + frameIntervalUs) {
+                    // Past the trimmed range: stop instead of decoding the rest of the file.
+                    decoder.releaseOutputBuffer(outputBufferIndex, false)
+                    reachedEnd = true
+                    continue
+                }
+
+                // Source slower than the target FPS: repeat the previous picture to keep the timeline.
+                while (hasRenderedFrame && captured < totalTargetFrames &&
+                    currentTargetPtsUs + frameIntervalUs / 2 < presentationTimeUs
+                ) {
+                    emitCurrentFrame()
+                }
+
+                val shouldRender = captured < totalTargetFrames &&
+                    presentationTimeUs >= (currentTargetPtsUs - (frameIntervalUs / 2))
+
+                if (shouldRender) {
+                    // Drop stale permits so a late callback cannot pair with the wrong frame.
+                    frameAvailableSemaphore.drainPermits()
+                    decoder.releaseOutputBuffer(outputBufferIndex, true)
+
+                    if (!frameAvailableSemaphore.tryAcquire(FRAME_AVAILABLE_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
+                        // The surface never delivered the frame: abort hardware decoding, caller falls back.
+                        return DecodeResult(captured, false)
                     }
-
-                    val presentationTimeUs = bufferInfo.presentationTimeUs
-                    val shouldRender = presentationTimeUs >= (currentTargetPtsUs - (frameIntervalUs / 2)) && presentationTimeUs <= (endPtsUs + frameIntervalUs)
-
-                    if (shouldRender && capturedFrames < totalTargetFrames) {
-                        decoder.releaseOutputBuffer(outputBufferIndex, true)
-
-                        if (frameAvailableSemaphore.tryAcquire(250, TimeUnit.MILLISECONDS)) {
-                            surfaceTexture.updateTexImage()
-
-                            val pooledBitmap = bitmapPool.acquire()
-                            renderer.drawAndRead(surfaceTexture, pixelBuffer, pooledBitmap)
-
-                            val isPart0 = overrideIsPart0 ?: (!multiPartMode || capturedFrames < part0TotalFrames)
-                            val partFrameIndex = if (overrideIsPart0 != null) {
-                                capturedFrames
-                            } else {
-                                if (isPart0) capturedFrames else capturedFrames - part0TotalFrames
-                            }
-                            val globalFrameIndex = frameIndexOffset + capturedFrames
-
-                            rawChannel.send(
-                                BootAnimationGenerator.RawFrameTask(globalFrameIndex, isPart0, partFrameIndex, pooledBitmap)
-                            )
-                            capturedFrames++
-                            currentTargetPtsUs += frameIntervalUs
-                        }
-                    } else {
-                        decoder.releaseOutputBuffer(outputBufferIndex, false)
-                        if (presentationTimeUs > currentTargetPtsUs + frameIntervalUs && capturedFrames < totalTargetFrames) {
-                            currentTargetPtsUs += frameIntervalUs
-                        }
-                    }
+                    activeTexture.updateTexImage()
+                    hasRenderedFrame = true
+                    emitCurrentFrame()
+                } else {
+                    decoder.releaseOutputBuffer(outputBufferIndex, false)
                 }
             }
 
-            return capturedFrames >= (totalTargetFrames * 0.7) // Success if at least 70% frames captured
+            if (captured >= totalTargetFrames) return DecodeResult(captured, true)
+
+            // Normal end of stream with a few frames missing (container duration slightly longer than
+            // the real content): hold the last picture. Anything bigger is left to the fallback.
+            if (hasRenderedFrame && captured >= totalTargetFrames * PAD_MIN_CAPTURED_RATIO) {
+                while (captured < totalTargetFrames) {
+                    coroutineContext.ensureActive()
+                    emitCurrentFrame()
+                }
+            }
+            return DecodeResult(captured, captured >= totalTargetFrames)
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
         } catch (e: InterruptedException) {
             throw e
         } catch (e: Exception) {
-            return false // Trigger fallback to multi-retriever
+            return DecodeResult(captured, false) // Caller produces the remaining frames with the fallback decoder
         } finally {
             try { renderer?.release() } catch (ignored: Exception) {}
             try { decoder?.stop() } catch (ignored: Exception) {}
@@ -385,6 +454,12 @@ internal object HardwareVideoDecoder {
         private val mvpMatrix = FloatArray(16)
         private val texMatrix = FloatArray(16)
 
+        private var aPositionLocation = -1
+        private var aTexCoordLocation = -1
+        private var uTextureLocation = -1
+        private var uMVPMatrixLocation = -1
+        private var uTexMatrixLocation = -1
+
         private val vertexShaderCode = """
             attribute vec4 aPosition;
             attribute vec4 aTexCoord;
@@ -399,7 +474,11 @@ internal object HardwareVideoDecoder {
 
         private val fragmentShaderCode = """
             #extension GL_OES_EGL_image_external : require
+            #ifdef GL_FRAGMENT_PRECISION_HIGH
+            precision highp float;
+            #else
             precision mediump float;
+            #endif
             uniform samplerExternalOES uTexture;
             varying vec2 vTexCoord;
             void main() {
@@ -409,6 +488,11 @@ internal object HardwareVideoDecoder {
 
         fun init() {
             program = createProgram(vertexShaderCode, fragmentShaderCode)
+            aPositionLocation = GLES20.glGetAttribLocation(program, "aPosition")
+            aTexCoordLocation = GLES20.glGetAttribLocation(program, "aTexCoord")
+            uTextureLocation = GLES20.glGetUniformLocation(program, "uTexture")
+            uMVPMatrixLocation = GLES20.glGetUniformLocation(program, "uMVPMatrix")
+            uTexMatrixLocation = GLES20.glGetUniformLocation(program, "uTexMatrix")
 
             // Setup FBO
             val fbos = IntArray(1)
@@ -511,12 +595,6 @@ internal object HardwareVideoDecoder {
 
             surfaceTexture.getTransformMatrix(texMatrix)
 
-            val aPositionLocation = GLES20.glGetAttribLocation(program, "aPosition")
-            val aTexCoordLocation = GLES20.glGetAttribLocation(program, "aTexCoord")
-            val uTextureLocation = GLES20.glGetUniformLocation(program, "uTexture")
-            val uMVPMatrixLocation = GLES20.glGetUniformLocation(program, "uMVPMatrix")
-            val uTexMatrixLocation = GLES20.glGetUniformLocation(program, "uTexMatrix")
-
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, textureId)
             GLES20.glUniform1i(uTextureLocation, 0)
@@ -537,6 +615,8 @@ internal object HardwareVideoDecoder {
 
             pixelBuffer.rewind()
             GLES20.glReadPixels(0, 0, frameWidth, frameHeight, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, pixelBuffer)
+            val glError = GLES20.glGetError()
+            check(glError == GLES20.GL_NO_ERROR) { "OpenGL error 0x${Integer.toHexString(glError)} while reading frame" }
             pixelBuffer.rewind()
 
             destinationBitmap.copyPixelsFromBuffer(pixelBuffer)
@@ -564,6 +644,13 @@ internal object HardwareVideoDecoder {
             GLES20.glAttachShader(prog, vertexShader)
             GLES20.glAttachShader(prog, fragmentShader)
             GLES20.glLinkProgram(prog)
+            val linkStatus = IntArray(1)
+            GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS, linkStatus, 0)
+            if (linkStatus[0] != GLES20.GL_TRUE) {
+                val log = GLES20.glGetProgramInfoLog(prog)
+                GLES20.glDeleteProgram(prog)
+                throw IllegalStateException("Could not link GL program: $log")
+            }
             return prog
         }
 
@@ -571,6 +658,13 @@ internal object HardwareVideoDecoder {
             val shader = GLES20.glCreateShader(type)
             GLES20.glShaderSource(shader, shaderCode)
             GLES20.glCompileShader(shader)
+            val compiled = IntArray(1)
+            GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, compiled, 0)
+            if (compiled[0] != GLES20.GL_TRUE) {
+                val log = GLES20.glGetShaderInfoLog(shader)
+                GLES20.glDeleteShader(shader)
+                throw IllegalStateException("Could not compile GL shader: $log")
+            }
             return shader
         }
     }

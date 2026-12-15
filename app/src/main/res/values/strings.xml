@@ -127,6 +127,10 @@
     <string name="preview_button">Preview</string>
     <string name="error_check_form">Please fix errors in the form before generating</string>
     <string name="generation_starting">Initializing generation&#8230;</string>
+    <string name="notif_channel_name">Boot animation generation</string>
+    <string name="notif_generation_title">Generating boot animation</string>
+    <string name="notif_generation_done">Boot animation ready</string>
+    <string name="notif_generation_failed">Generation failed</string>
     <string name="share_chooser_title">Share Boot Animation</string>
     <string name="error_could_not_share">Could not share file</string>
 
@@ -174,4 +178,9 @@
     <string name="about_copyright">Copyright &#169; 2026 Yervant</string>
     <string name="about_license_title">GNU General Public License v3.0</string>
     <string name="about_license_body">This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.\n\nThis program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.</string>
+
+    <!-- Accessibility -->
+    <string name="preview_frame_description">Preview frame</string>
+    <string name="previous_frame_description">Previous frame</string>
+    <string name="next_frame_description">Next frame</string>
 </resources>

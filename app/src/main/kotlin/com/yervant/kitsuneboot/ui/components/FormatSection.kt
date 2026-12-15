@@ -154,7 +154,7 @@ fun FormatSection(
                     )
                 }
 
-                Slider(
+                ControlledSlider(
                     value = qualityInt.toFloat(),
                     onValueChange = { onQualityChanged(it.toInt().toString()) },
                     valueRange = 1f..100f,
