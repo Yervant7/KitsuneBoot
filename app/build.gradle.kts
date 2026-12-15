@@ -53,8 +53,8 @@ android {
         applicationId = "com.yervant.kitsuneboot"
         minSdk = 29
         targetSdk = 37
-        versionCode = 110
-        versionName = "v1.1.0"
+        versionCode = 120
+        versionName = "v1.2.0"
 
         signingConfig = signingConfigs.getByName("debug")
 
